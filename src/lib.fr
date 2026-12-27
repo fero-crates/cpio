@@ -1,0 +1,240 @@
+//! Pure-Fero deterministic SVR4 `newc` (`070701`) CPIO archive reader and writer.
+//!
+//! Used by Linux RPM v4 payloads and initramfs images.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use cpio::{CpioArchive, CpioWriter};
+//!
+//! let mut w = CpioWriter::new();
+//! w.add_dir("./usr/bin", 0o755).unwrap();
+//! w.add_file("./usr/bin/app", 0o755, b"#!/bin/sh\n").unwrap();
+//! let bytes = w.finish();
+//!
+//! let archive = CpioArchive::parse(&bytes).unwrap();
+//! assert_eq!(archive.entries().len(), 2);
+//! assert_eq!(archive.get("./usr/bin/app").unwrap().data, b"#!/bin/sh\n");
+//! ```
+
+#![deny(missing_docs)]
+
+use errors::Error;
+
+const CPIO_NEWC_MAGIC: &[u8] = b"070701";
+
+/// Error returned while reading or writing a CPIO archive.
+#[derive(Debug, Error)]
+pub enum CpioError {
+    /// Invalid header, magic, or truncated CPIO stream.
+    #[error("cpio format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for CPIO operations.
+pub type Result<T> = std::result::Result<T, CpioError>;
+
+/// A parsed SVR4 `newc` CPIO archive entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpioEntry {
+    /// Entry path.
+    pub path: String,
+    /// Full POSIX mode (file type + permission bits).
+    pub mode: u32,
+    /// Entry payload bytes (or symlink target bytes for symlinks).
+    pub data: Vec<u8>,
+}
+
+/// Parsed SVR4 `newc` CPIO archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpioArchive {
+    entries: Vec<CpioEntry>,
+}
+
+impl CpioArchive {
+    /// Parses all entries (excluding the `TRAILER!!!` sentinel) from an SVR4 `newc` CPIO byte
+    /// slice.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use cpio::{CpioArchive, CpioWriter};
+    ///
+    /// let mut w = CpioWriter::new();
+    /// w.add_file("./bin/demo", 0o755, b"hi").unwrap();
+    /// let archive = CpioArchive::parse(&w.finish()).unwrap();
+    /// assert_eq!(archive.get("./bin/demo").unwrap().data, b"hi");
+    /// ```
+    pub fn parse(bytes: &[u8]) -> Result<CpioArchive> {
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos + 110 <= bytes.len() {
+            let hdr = &bytes[pos..pos + 110];
+            if &hdr[0..6] != CPIO_NEWC_MAGIC {
+                return Err(CpioError::Format(
+                    "invalid CPIO header magic (expected `070701`)".to_string(),
+                ));
+            }
+            let mode = parse_hex_u32(&hdr[14..22])?;
+            let filesize = parse_hex_u32(&hdr[54..62])? as usize;
+            let namesize = parse_hex_u32(&hdr[94..102])? as usize;
+            if namesize == 0 {
+                return Err(CpioError::Format("CPIO namesize is zero".to_string()));
+            }
+            pos += 110;
+            if pos + namesize > bytes.len() {
+                return Err(CpioError::Format("truncated CPIO filename".to_string()));
+            }
+            let name_bytes = &bytes[pos..pos + namesize - 1];
+            let path = std::str::from_utf8(name_bytes)
+                .map_err(|e| CpioError::Format(e.to_string()))?
+                .to_string();
+            pos = align4(pos + namesize);
+            if pos + filesize > bytes.len() {
+                return Err(CpioError::Format("truncated CPIO file payload".to_string()));
+            }
+            let data = bytes[pos..pos + filesize].to_vec();
+            pos = align4(pos + filesize);
+            if path == "TRAILER!!!" {
+                break;
+            }
+            entries.push(CpioEntry { path, mode, data });
+        }
+        Ok(CpioArchive { entries })
+    }
+
+    /// Returns all parsed entries in archive order.
+    pub fn entries(&self) -> &[CpioEntry] {
+        &self.entries
+    }
+
+    /// Looks up the first entry matching `path`.
+    pub fn get(&self, path: &str) -> Option<&CpioEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    /// Consumes the archive and returns its owned entries.
+    pub fn into_entries(self) -> Vec<CpioEntry> {
+        self.entries
+    }
+}
+
+/// Deterministic SVR4 `newc` (`070701`) CPIO archive writer.
+#[derive(Clone, Debug, Default)]
+pub struct CpioWriter {
+    buf: Vec<u8>,
+    next_ino: u32,
+}
+
+impl CpioWriter {
+    /// Creates an empty SVR4 `newc` CPIO writer.
+    pub fn new() -> CpioWriter {
+        CpioWriter {
+            buf: Vec::new(),
+            next_ino: 1,
+        }
+    }
+
+    /// Appends a directory entry (`0o040000 | mode`).
+    pub fn add_dir(&mut self, path: &str, mode: u32) -> Result<()> {
+        self.write_entry(path, 0o040000 | (mode & 0o7777), 2, &[])
+    }
+
+    /// Appends a regular file entry (`0o100000 | mode`).
+    pub fn add_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
+        self.write_entry(path, 0o100000 | (mode & 0o7777), 1, data)
+    }
+
+    /// Appends a symbolic link entry (`0o120777`).
+    pub fn add_symlink(&mut self, path: &str, target: &str) -> Result<()> {
+        self.write_entry(path, 0o120777, 1, target.as_bytes())
+    }
+
+    /// Writes the `TRAILER!!!` record and returns the finalized CPIO archive bytes.
+    pub fn finish(mut self) -> Vec<u8> {
+        let _ = self.write_entry_raw("TRAILER!!!", 0, 0, 1, &[]);
+        self.buf
+    }
+
+    fn write_entry(&mut self, path: &str, mode: u32, nlink: u32, data: &[u8]) -> Result<()> {
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.saturating_add(1);
+        self.write_entry_raw(path, ino, mode, nlink, data)
+    }
+
+    fn write_entry_raw(
+        &mut self,
+        path: &str,
+        ino: u32,
+        mode: u32,
+        nlink: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        if path.contains('\0') {
+            return Err(CpioError::Format(
+                "CPIO path must not contain NUL bytes".to_string(),
+            ));
+        }
+        let namesize = (path.len() + 1) as u32;
+        let filesize = data.len() as u32;
+        self.buf.extend_from_slice(CPIO_NEWC_MAGIC);
+        let fields = format!(
+            "{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+            ino,
+            mode,
+            0u32,
+            0u32,
+            nlink,
+            0u32,
+            filesize,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            namesize,
+            0u32
+        );
+        self.buf.extend_from_slice(fields.as_bytes());
+        self.buf.extend_from_slice(path.as_bytes());
+        self.buf.push(0);
+        pad4(&mut self.buf);
+        self.buf.extend_from_slice(data);
+        pad4(&mut self.buf);
+        Ok(())
+    }
+}
+
+fn parse_hex_u32(slice: &[u8]) -> Result<u32> {
+    let s = std::str::from_utf8(slice).map_err(|e| CpioError::Format(e.to_string()))?;
+    u32::from_str_radix(s, 16)
+        .map_err(|e| CpioError::Format(format!("invalid CPIO hex field `{s}`: {e}")))
+}
+
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn pad4(buf: &mut Vec<u8>) {
+    let rem = buf.len() % 4;
+    if rem != 0 {
+        buf.resize(buf.len() + (4 - rem), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_cpio_entries() {
+        let mut w = CpioWriter::new();
+        w.add_dir("./bin", 0o755).unwrap();
+        w.add_file("./bin/demo", 0o755, b"hello").unwrap();
+        w.add_symlink("./bin/link", "demo").unwrap();
+        let archive = CpioArchive::parse(&w.finish()).unwrap();
+
+        assert_eq!(archive.entries().len(), 3);
+        assert_eq!(archive.get("./bin/demo").unwrap().data, b"hello");
+        assert_eq!(archive.get("./bin/link").unwrap().data, b"demo");
+    }
+}

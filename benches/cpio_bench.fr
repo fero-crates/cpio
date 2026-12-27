@@ -1,0 +1,17 @@
+use std::bench::{Bencher, black_box};
+
+use cpio::{CpioArchive, CpioWriter};
+
+#[bench]
+fn cpio_write_and_parse_32k(b: &mut Bencher) {
+    let payload = vec![0x7au8; 32 * 1024];
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut w = CpioWriter::new();
+        w.add_file("./usr/bin/app", 0o755, black_box(payload.as_slice()))
+            .unwrap();
+        let raw = w.finish();
+        let parsed = CpioArchive::parse(black_box(&raw)).unwrap();
+        black_box(parsed.entries().len())
+    });
+}

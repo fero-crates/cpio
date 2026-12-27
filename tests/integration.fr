@@ -1,0 +1,14 @@
+use cpio::{CpioArchive, CpioWriter};
+
+#[test]
+fn integration_cpio_roundtrip() {
+    let mut w = CpioWriter::new();
+    w.add_dir("./usr", 0o755).unwrap();
+    w.add_file("./usr/hello", 0o644, b"cpio payload").unwrap();
+    w.add_symlink("./usr/alias", "hello").unwrap();
+
+    let archive = CpioArchive::parse(&w.finish()).unwrap();
+    assert_eq!(archive.entries().len(), 3);
+    assert_eq!(archive.get("./usr/hello").unwrap().data, b"cpio payload");
+    assert_eq!(archive.get("./usr/alias").unwrap().data, b"hello");
+}
