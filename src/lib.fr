@@ -175,8 +175,8 @@ impl CpioWriter {
                 "CPIO path must not contain NUL bytes".to_string(),
             ));
         }
-        let namesize = (path.len() + 1) as u32;
-        let filesize = data.len() as u32;
+        let namesize = header_field(path.len() + 1)?;
+        let filesize = header_field(data.len())?;
         self.buf.extend_from_slice(CPIO_NEWC_MAGIC);
         let fields = format!(
             "{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
@@ -202,6 +202,12 @@ impl CpioWriter {
         pad4(&mut self.buf);
         Ok(())
     }
+}
+
+/// A length as the header has it, with 32 bits.
+fn header_field(len: usize) -> Result<u32> {
+    u32::try_from(len)
+        .map_err(|_| CpioError::Format(format!("{len} bytes are too much for a CPIO entry")))
 }
 
 fn parse_hex_u32(slice: &[u8]) -> Result<u32> {
@@ -236,5 +242,11 @@ mod tests {
         assert_eq!(archive.entries().len(), 3);
         assert_eq!(archive.get("./bin/demo").unwrap().data, b"hello");
         assert_eq!(archive.get("./bin/link").unwrap().data, b"demo");
+    }
+
+    #[test]
+    fn length_over_32_bits_is_an_error() {
+        assert_eq!(header_field(0xffff_ffff).unwrap(), 0xffff_ffff);
+        assert!(header_field(0xffff_ffff + 1).is_err());
     }
 }
