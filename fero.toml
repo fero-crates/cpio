@@ -1,6 +1,6 @@
 [package]
 name = "cpio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure-Fero deterministic SVR4 newc CPIO archive reader and writer"
 license = "MIT"
 repository = "https://github.com/fero-crates/cpio"
@@ -9,4 +9,4 @@ categories = ["encoding", "filesystem"]
 keywords = ["cpio", "newc", "rpm", "initramfs", "archive"]
 
 [dependencies]
-errors = "0.1"
+errors = "0.1.1"
